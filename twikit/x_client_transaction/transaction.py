@@ -10,7 +10,7 @@ from functools import reduce
 from .cubic_curve import Cubic
 from .interpolate import interpolate
 from .rotation import convert_rotation_to_matrix
-from ..errors import TwitterException, Unauthorized
+from ..errors import UnsupportedTransactionMetadata, Unauthorized
 from .utils import check_response, float_to_hex, is_odd, base64_encode, handle_x_migration
 
 ON_DEMAND_FILE_REGEX = re.compile(
@@ -57,7 +57,7 @@ class ClientTransaction:
         if not key_byte_indices:
             if response.select_one('input[autocomplete="username"]'):
                 raise Unauthorized('X returned a sign-in page during initialization')
-            raise TwitterException('X returned unsupported transaction metadata')
+            raise UnsupportedTransactionMetadata('X returned unsupported transaction metadata')
         key_byte_indices = list(map(int, key_byte_indices))
         return key_byte_indices[0], key_byte_indices[1:]
 

@@ -8,7 +8,7 @@ import os
 import warnings
 from functools import partial
 from typing import Any, AsyncGenerator, Literal
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import filetype
 import pyotp
@@ -33,6 +33,7 @@ from ..errors import (
     TweetNotAvailable,
     TwitterException,
     Unauthorized,
+    UnsupportedTransactionMetadata,
     UserNotFound,
     UserUnavailable,
     raise_exceptions_from_response
@@ -58,6 +59,7 @@ from ..utils import (
 )
 from ..x_client_transaction import ClientTransaction
 from .gql import GQLClient
+from .history import read_history
 from .v11 import V11Client
 
 
@@ -68,6 +70,19 @@ def _check_graphql(data: Any, response: Response) -> None:
     payload = data.get('data')
     if not isinstance(payload, dict) or not any(value is not None for value in payload.values()):
         raise TwitterException('GraphQL returned no data', headers=response.headers)
+
+
+def _entry_id(entry: dict) -> str:
+    return entry.get('entry_id') or entry.get('entryId', '')
+
+
+def _cursor(items: list[dict], direction: str) -> str | None:
+    for item in items:
+        content = item.get('content', {})
+        kind = content.get('cursor_type') or content.get('cursorType')
+        if kind == direction or _entry_id(item).startswith('cursor-' + direction.lower()):
+            return content.get('value')
+    return None
 
 
 class Client:
@@ -1597,17 +1612,17 @@ class Client:
         tweet = None
 
         for entry in entries:
-            if entry['entryId'].startswith('cursor'):
+            if _entry_id(entry).startswith('cursor'):
                 continue
             tweet_object = tweet_from_data(self, entry)
             if tweet_object is None:
                 continue
 
-            if entry['entryId'].startswith('tweetdetailrelatedtweets'):
+            if _entry_id(entry).startswith('tweetdetailrelatedtweets'):
                 related_tweets.append(tweet_object)
                 continue
 
-            if entry['entryId'] == f'tweet-{tweet_id}':
+            if _entry_id(entry) == f'tweet-{tweet_id}':
                 tweet = tweet_object
             else:
                 if tweet is None:
@@ -1618,14 +1633,14 @@ class Client:
                     show_replies = None
 
                     for reply in entry['content']['items'][1:]:
-                        if 'tweetcomposer' in reply['entryId']:
+                        if 'tweetcomposer' in _entry_id(reply):
                             continue
-                        if 'tweet' in reply.get('entryId'):
+                        if 'tweet' in _entry_id(reply):
                             rpl = tweet_from_data(self, reply)
                             if rpl is None:
                                 continue
                             replies.append(rpl)
-                        if 'cursor' in reply.get('entryId'):
+                        if 'cursor' in _entry_id(reply):
                             sr_cursor = reply['item']['itemContent']['value']
                             show_replies = partial(
                                 self._show_more_replies,
@@ -1646,14 +1661,13 @@ class Client:
         if tweet is None or tweet.id != tweet_id:
             raise TweetNotAvailable(f'Tweet {tweet_id} missing from detail response')
 
-        if entries[-1]['entryId'].startswith('cursor'):
-            # if has more replies
-            reply_next_cursor = entries[-1]['content']['itemContent']['value']
-            _fetch_more_replies = partial(self._get_more_replies,
-                                          tweet_id, reply_next_cursor)
-        else:
-            reply_next_cursor = None
-            _fetch_more_replies = None
+        reply_next_cursor = _cursor(entries, 'Bottom')
+        if not reply_next_cursor and _entry_id(entries[-1]).startswith('cursor'):
+            reply_next_cursor = entries[-1]['content'].get('itemContent', {}).get('value')
+        _fetch_more_replies = (
+            partial(self._get_more_replies, tweet_id, reply_next_cursor)
+            if reply_next_cursor else None
+        )
 
         tweet.replies = Result(
             replies_list,
@@ -1856,6 +1870,41 @@ class Client:
             raise TwitterException(f'Invalid note id: {note_id}')
         return CommunityNote(self, note_data)
 
+    async def get_history(
+        self, source: Literal['bookmarks', 'likes'], count: int = 20
+    ) -> Result[Tweet]:
+        """Read up to count posts from the signed-in user's first History page.
+
+        This snapshot has no pagination callbacks. Use the GraphQL methods
+        when a continuation cursor is needed.
+        """
+        if source not in ('bookmarks', 'likes') or count <= 0:
+            raise ValueError('Expected bookmarks or likes and a positive count')
+        if self._act_as is not None:
+            raise TwitterException('History does not support delegated accounts')
+        entries = await read_history(self.http, source)
+        tweets = []
+        for entry in entries:
+            if not _entry_id(entry).startswith('tweet-'):
+                continue
+            tweet = tweet_from_data(self, entry)
+            if tweet is not None:
+                if _entry_id(entry) != f'tweet-{tweet.id}':
+                    raise TwitterException('X History returned a mismatched tweet ID')
+                tweets.append(tweet)
+                if len(tweets) == count:
+                    break
+        if not tweets and any(not _entry_id(e).startswith('cursor-') for e in entries):
+            raise TwitterException('No readable tweets in X History entries')
+        return Result(tweets)
+
+    def _is_current_user(self, user_id: str) -> bool:
+        # History is scoped to the signed-in user, even when another ID was requested.
+        twid = self.http.cookies.get('twid')
+        if twid:
+            return unquote(twid).strip('"') == 'u=' + user_id
+        return bool(self._user_id) and self._user_id == user_id
+
     async def get_user_tweets(
         self,
         user_id: str,
@@ -1924,7 +1973,12 @@ class Client:
             'Media': self.gql.user_media,
             'Likes': self.gql.user_likes,
         }[tweet_type]
-        response, http_response = await f(user_id, count, cursor)
+        try:
+            response, http_response = await f(user_id, count, cursor)
+        except UnsupportedTransactionMetadata:
+            if tweet_type != 'Likes' or cursor is not None or not self._is_current_user(user_id):
+                raise
+            return await self.get_history('likes', count)
         if tweet_type == 'Likes':
             _check_graphql(response, http_response)
 
@@ -1936,8 +1990,8 @@ class Client:
         items = instructions[-1]['entries']
         if not items:
             return Result([])
-        next_cursor = items[-1]['content']['value']
-        previous_cursor = items[-2]['content']['value']
+        next_cursor = _cursor(items, 'Bottom')
+        previous_cursor = _cursor(items, 'Top')
 
         if tweet_type == 'Media':
             if cursor is None:
@@ -1947,7 +2001,7 @@ class Client:
 
         results = []
         for item in items:
-            entry_id = item['entryId']
+            entry_id = _entry_id(item)
 
             if not entry_id.startswith(('tweet', 'profile-conversation', 'profile-grid')):
                 continue
@@ -1972,9 +2026,9 @@ class Client:
 
         return Result(
             results,
-            partial(self.get_user_tweets, user_id, tweet_type, count, next_cursor),
+            partial(self.get_user_tweets, user_id, tweet_type, count, next_cursor) if next_cursor else None,
             next_cursor,
-            partial(self.get_user_tweets, user_id, tweet_type, count, previous_cursor),
+            partial(self.get_user_tweets, user_id, tweet_type, count, previous_cursor) if previous_cursor else None,
             previous_cursor
         )
 
@@ -2295,7 +2349,12 @@ class Client:
         <Tweet id="...">
         """
         if folder_id is None:
-            response, http_response = await self.gql.bookmarks(count, cursor)
+            try:
+                response, http_response = await self.gql.bookmarks(count, cursor)
+            except UnsupportedTransactionMetadata:
+                if cursor is not None:
+                    raise
+                return await self.get_history('bookmarks', count)
         else:
             response, http_response = await self.gql.bookmark_folder_timeline(count, cursor, folder_id)
         _check_graphql(response, http_response)
@@ -2304,10 +2363,10 @@ class Client:
         if not items_ or not items_[0]:
             return Result([])
         items = items_[0]
-        next_cursor = items[-1]['content']['value']
+        next_cursor = _cursor(items, 'Bottom')
         if folder_id is None:
-            previous_cursor = items[-2]['content']['value']
-            fetch_previous_result = partial(self.get_bookmarks, count, previous_cursor, folder_id)
+            previous_cursor = _cursor(items, 'Top')
+            fetch_previous_result = partial(self.get_bookmarks, count, previous_cursor, folder_id) if previous_cursor else None
         else:
             previous_cursor = None
             fetch_previous_result = None
@@ -2321,7 +2380,7 @@ class Client:
 
         return Result(
             results,
-            partial(self.get_bookmarks, count, next_cursor, folder_id),
+            partial(self.get_bookmarks, count, next_cursor, folder_id) if next_cursor else None,
             next_cursor,
             fetch_previous_result,
             previous_cursor

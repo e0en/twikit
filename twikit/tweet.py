@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 from .geo import Place
@@ -100,7 +100,26 @@ class Tweet:
     def __init__(self, client: Client, data: dict, user: User = None) -> None:
         self._client = client
         self._data = data
-        self._legacy: dict = self._data['legacy']
+        self._legacy = dict(data.get('legacy') or {})
+        details = data.get('details') or {}
+        self._legacy.update(data.get('counts') or {})
+        perspective = data.get('perspective') or {}
+        for flag in ('bookmarked', 'favorited', 'retweeted'):
+            if flag in perspective:
+                self._legacy[flag] = perspective[flag]
+        if 'full_text' in details:
+            self._legacy['full_text'] = details['full_text']
+        if 'created_at_ms' in details:
+            dt = datetime.fromtimestamp(int(details['created_at_ms']) / 1000, timezone.utc)
+            self._legacy['created_at'] = dt.strftime('%a %b %d %H:%M:%S %z %Y')
+        entities = dict(self._legacy.get('entities') or {})
+        if data.get('media_entities2'):
+            entities['media'] = data['media_entities2']
+        if data.get('url_entities'):
+            entities['urls'] = data['url_entities']
+        if details.get('hashtag_entities'):
+            entities['hashtags'] = details['hashtag_entities']
+        self._legacy['entities'] = entities
         self.user = user
 
         self.replies: Result[Tweet] | None = None
@@ -130,7 +149,7 @@ class Tweet:
 
     @property
     def is_quote_status(self) -> bool:
-        return self._legacy['is_quote_status']
+        return self._legacy.get('is_quote_status', bool(self._data.get('quoted_status_result')))
 
     @property
     def possibly_sensitive(self) -> bool:
@@ -562,23 +581,24 @@ class Tweet:
 
 def tweet_from_data(client: Client, data: dict) -> Tweet:
     ':meta private:'
-    tweet_data_ = find_dict(data, 'result', True)
-    if not tweet_data_:
-        return None
-    tweet_data = tweet_data_[0]
-
-    if tweet_data.get('__typename') == 'TweetTombstone':
+    # Prefer the post result over unrelated results such as user or card data.
+    content = data.get('content') or {}
+    item = content.get('itemContent') or content.get('item_content') or {}
+    if 'tweet_results' in item:
+        tweet_data = (item['tweet_results'] or {}).get('result')
+    else:
+        results = find_dict(data, 'result', True)
+        tweet_data = results[0] if results else None
+    if not isinstance(tweet_data, dict) or tweet_data.get('__typename') == 'TweetTombstone':
         return None
     if 'tweet' in tweet_data:
         tweet_data = tweet_data['tweet']
-    if 'core' not in tweet_data:
+    if not tweet_data or not tweet_data.get('rest_id') or not ('legacy' in tweet_data or 'details' in tweet_data):
         return None
-    if 'result' not in tweet_data['core']['user_results']:
+    author = (tweet_data.get('core') or {}).get('user_results') or {}
+    user_data = author.get('result')
+    if not user_data or not user_data.get('rest_id'):
         return None
-    if 'legacy' not in tweet_data:
-        return None
-
-    user_data = tweet_data['core']['user_results']['result']
     return Tweet(client, tweet_data, User(client, user_data))
 
 

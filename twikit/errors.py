@@ -12,6 +12,10 @@ class TwitterException(Exception):
         else:
             self.headers = dict(headers)
 
+class UnsupportedTransactionMetadata(TwitterException):
+    """The X homepage does not provide the metadata needed by this client."""
+
+
 class BadRequest(TwitterException):
     """
     Exception raised for 400 Bad Request errors.

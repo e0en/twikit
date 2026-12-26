@@ -14,6 +14,25 @@ To confirm a change, fetch the same post again and require the corresponding
 `bookmarked` or `favorited` flag to be explicitly `False`. Missing flags
 return `None` and leave the outcome unknown.
 
+### Reading signed-in History
+
+With a signed-in client, use the read-only History pages for a first-page snapshot.
+
+```python
+bookmarks = await client.get_history("bookmarks", count=5)
+likes = await client.get_history("likes", count=5)
+```
+
+When X omits transaction metadata during initialization, `get_bookmarks()`
+and `get_user_tweets(user_id, "Likes")` can also return this snapshot. Likes
+require a matching signed-in user ID. Folder queries, continuation requests,
+and delegated accounts do not use the fallback. Authentication and rate limit
+errors propagate to the caller.
+
+History results contain at most the requested count from one page. They have
+no continuation cursor, so an empty `next()` does not establish that the account
+has no older posts. A missing timeline raises an exception.
+
 > [!NOTE]
 > https://github.com/d60/twitter_login (under development)
 
