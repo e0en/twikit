@@ -58,6 +58,7 @@ from ..utils import (
     httpx_transport_to_url
 )
 from ..x_client_transaction import ClientTransaction
+from ..firefox import FirefoxHistory
 from .gql import GQLClient
 from .history import read_history
 from .v11 import V11Client
@@ -1871,18 +1872,58 @@ class Client:
         return CommunityNote(self, note_data)
 
     async def get_history(
-        self, source: Literal['bookmarks', 'likes'], count: int = 20
+        self, source: Literal['bookmarks', 'likes'], count: int = 20, *,
+        browser: FirefoxHistory | None = None
     ) -> Result[Tweet]:
-        """Read up to count posts from the signed-in user's first History page.
+        """Read signed-in History. Pass an open FirefoxHistory to enable scrolling.
 
-        This snapshot has no pagination callbacks. Use the GraphQL methods
-        when a continuation cursor is needed.
+        With a browser, count caps each result. Consume next() in order inside
+        the context. Without a browser the HTTP response is a single snapshot.
         """
         if source not in ('bookmarks', 'likes') or count <= 0:
             raise ValueError('Expected bookmarks or likes and a positive count')
         if self._act_as is not None:
             raise TwitterException('History does not support delegated accounts')
-        entries = await read_history(self.http, source)
+        if browser is None:
+            entries = await read_history(self.http, source)
+            return Result(self._history_tweets(entries)[:count])
+
+        seen_ids = set()
+        cursors = set()
+        pending = []
+        cursor = None
+        page_number = 0
+
+        async def advance(expected: int) -> Result[Tweet]:
+            nonlocal cursor, page_number
+            if expected != page_number:
+                raise TwitterException('History results must be consumed in order')
+            page_number += 1
+            if not pending:
+                entries = await browser.read(source, cursor)
+                tweets = self._history_tweets(entries)
+                if not tweets:
+                    return Result([])
+                cursor = _cursor(entries, 'Bottom')
+                if cursor and cursor in cursors:
+                    raise TwitterException('Repeated X History cursor')
+                if cursor:
+                    cursors.add(cursor)
+                for tweet in tweets:
+                    if tweet.id not in seen_ids:
+                        seen_ids.add(tweet.id)
+                        pending.append(tweet)
+                if not pending and cursor:
+                    raise TwitterException('X History cursor advanced without new posts')
+
+            rows = pending[:count]
+            del pending[:count]
+            more = partial(advance, page_number) if pending or cursor else None
+            return Result(rows, more, cursor if not pending else None)
+
+        return await advance(0)
+
+    def _history_tweets(self, entries: list[dict]) -> list[Tweet]:
         tweets = []
         for entry in entries:
             if not _entry_id(entry).startswith('tweet-'):
@@ -1892,11 +1933,9 @@ class Client:
                 if _entry_id(entry) != f'tweet-{tweet.id}':
                     raise TwitterException('X History returned a mismatched tweet ID')
                 tweets.append(tweet)
-                if len(tweets) == count:
-                    break
         if not tweets and any(not _entry_id(e).startswith('cursor-') for e in entries):
             raise TwitterException('No readable tweets in X History entries')
-        return Result(tweets)
+        return tweets
 
     def _is_current_user(self, user_id: str) -> bool:
         # History is scoped to the signed-in user, even when another ID was requested.

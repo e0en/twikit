@@ -204,3 +204,65 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[0].user.screen_name, "profile")
         self.assertIs(rows[0].favorited, False)
         self.assertIsNone(rows.next_cursor)
+
+    async def test_browser_cursor_and_buffered_rows(self):
+        from unittest.mock import AsyncMock, call
+
+        bottom = {
+            "entry_id": "cursor-bottom",
+            "content": {"cursor_type": "Bottom", "value": "opaque"},
+        }
+        browser = Mock()
+        browser.read = AsyncMock(
+            side_effect=[
+                [entry(1), entry(2), entry(3), bottom],
+                [entry(3), entry(4), entry(5)],
+            ]
+        )
+        first = await self.client.get_history("bookmarks", count=2, browser=browser)
+        self.assertEqual([t.id for t in first], ["1", "2"])
+        buffered = await first.next()
+        self.assertEqual([t.id for t in buffered], ["3"])
+        self.assertEqual(buffered.next_cursor, "opaque")
+        browser.read.assert_awaited_once_with("bookmarks", None)
+        following = await buffered.next()
+        self.assertEqual([t.id for t in following], ["4", "5"])
+        self.assertEqual(len(await following.next()), 0)
+        self.assertEqual(
+            browser.read.await_args_list,
+            [call("bookmarks", None), call("bookmarks", "opaque")],
+        )
+        with self.assertRaises(TwitterException):
+            await first.next()
+        self.assertEqual(self.paths, [])
+
+    async def test_browser_rejects_repeated_cursor_and_duplicate_page(self):
+        from unittest.mock import AsyncMock
+
+        def bottom(value):
+            return {
+                "entryId": "cursor-bottom",
+                "content": {"cursorType": "Bottom", "value": value},
+            }
+
+        for second in [[entry(2), bottom("a")], [entry(1), bottom("b")]]:
+            browser = Mock()
+            browser.read = AsyncMock(side_effect=[[entry(1), bottom("a")], second])
+            first = await self.client.get_history("likes", browser=browser)
+            with self.assertRaises(TwitterException):
+                await first.next()
+
+    async def test_terminal_cursor_only_response(self):
+        from unittest.mock import AsyncMock
+
+        bottom = {
+            "entry_id": "cursor-bottom",
+            "content": {"cursor_type": "Bottom", "value": "end"},
+        }
+        browser = Mock()
+        browser.read = AsyncMock(side_effect=[[entry(1), bottom], [bottom]])
+        first = await self.client.get_history("bookmarks", browser=browser)
+        last = await first.next()
+        self.assertEqual(len(last), 0)
+        self.assertEqual(len(await last.next()), 0)
+        self.assertEqual(browser.read.await_count, 2)

@@ -29,9 +29,47 @@ require a matching signed-in user ID. Folder queries, continuation requests,
 and delegated accounts do not use the fallback. Authentication and rate limit
 errors propagate to the caller.
 
-History results contain at most the requested count from one page. They have
-no continuation cursor, so an empty `next()` does not establish that the account
-has no older posts. A missing timeline raises an exception.
+Without a browser, History returns only the first page. An empty `next()` on
+that snapshot does not establish that the account has no older posts.
+
+### Reading subsequent pages with Firefox
+
+Install the `firefox` extra (Python 3.9+) and use a running Firefox with
+WebDriver BiDi enabled at `ws://127.0.0.1:9222/session`. Keep a signed-in X
+tab open. Firefox supplies the account for these reads. Session cookies stay
+in Firefox. Each context opens its own temporary tab and closes it on exit.
+
+```sh
+uv pip install '.[firefox]'
+```
+
+```python
+import asyncio
+from twikit import Client
+from twikit.firefox import FirefoxHistory
+
+
+async def main():
+    client = Client()
+    async with client.http:
+        for source in ("bookmarks", "likes"):
+            if source == "likes":
+                await asyncio.sleep(15)
+            async with FirefoxHistory() as browser:
+                page = await client.get_history(source, count=20, browser=browser)
+                print(source, len(page))
+                second = await page.next()
+                print(source, len(second))
+
+
+asyncio.run(main())
+```
+
+Consume each result once, in order, inside the context. `count` caps the number
+of posts returned per call. Smaller calls drain buffered posts before Firefox
+scrolls again. Use `await page.next()` until it returns an empty result. The
+browser matches the exact cursor and timeline and waits at least 15 seconds
+between scrolls. HTTP 429, repeated cursors and missing responses raise errors.
 
 > [!NOTE]
 > https://github.com/d60/twitter_login (under development)
