@@ -20,7 +20,8 @@ setup(
         'lxml',
         'webvtt-py',
         'm3u8',
-        'Js2Py-3.13'
+        'Js2Py-3.13; python_version < "3.14"',
+        'quickjs-ng>=0.18.0.2; python_version >= "3.14"',
     ],
     python_requires='>=3.8',
     description='Twitter API wrapper for python with **no API key required**.',

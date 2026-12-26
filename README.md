@@ -1,3 +1,19 @@
+## Python 3.15 fork
+
+This branch uses QuickJS on Python 3.14 and newer. Earlier versions keep
+Js2Py. Install this branch and run the offline checks from the repository root.
+
+```sh
+uv run --python 3.15 --with . python -m unittest discover -s tests
+```
+
+An X sign-in page during initialization raises `Unauthorized`. A failed
+initialization leaves the client ready for a later attempt. Bookmark and like
+removals raise `TwitterException` on GraphQL errors even with HTTP 200.
+To confirm a change, fetch the same post again and require the corresponding
+`bookmarked` or `favorited` flag to be explicitly `False`. Missing flags
+return `None` and leave the outcome unknown.
+
 > [!NOTE]
 > https://github.com/d60/twitter_login (under development)
 

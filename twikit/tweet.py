@@ -53,7 +53,7 @@ class Tweet:
         The count of replies to the tweet.
     favorite_count : :class:`int`
         The count of favorites or likes for the tweet.
-    favorited : :class:`bool`
+    favorited : :class:`bool` | None
         Indicates if the tweet is favorited.
     view_count: :class:`int` | None
         The count of views.
@@ -63,7 +63,7 @@ class Tweet:
         The count of retweets for the tweet.
     bookmark_count : :class:`int`
         The count of bookmarks for the tweet.
-    bookmarked : :class:`bool`
+    bookmarked : :class:`bool` | None
         Indicates if the tweet is bookmarked.
     place : :class:`.Place` | None
         The location associated with the tweet.
@@ -153,8 +153,8 @@ class Tweet:
         return self._legacy['favorite_count']
 
     @property
-    def favorited(self) -> bool:
-        return self._legacy['favorited']
+    def favorited(self) -> bool | None:
+        return self._legacy.get('favorited')
 
     @property
     def retweet_count(self) -> int:
@@ -169,7 +169,7 @@ class Tweet:
         return self._legacy.get('bookmark_count')
 
     @property
-    def bookmarked(self) -> bool:
+    def bookmarked(self) -> bool | None:
         return self._legacy.get('bookmarked')
 
     @property

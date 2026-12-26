@@ -6,7 +6,7 @@ from functools import partial
 from typing import Any, Literal
 from urllib.parse import urlparse
 
-from httpx import AsyncClient, AsyncHTTPTransport, Response
+from httpx import AsyncClient, AsyncHTTPTransport, Cookies, Response
 from httpx._utils import URLPattern
 
 from ..client.gql import GQLClient
@@ -85,7 +85,6 @@ class GuestClient:
 
         self.http = AsyncClient(proxy=proxy, **kwargs)
         self.language = language
-        self.proxy = proxy
 
         self._token = TOKEN
         self._user_agent = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
@@ -107,15 +106,17 @@ class GuestClient:
         headers = kwargs.pop('headers', {})
 
         if not self.client_transaction.home_page_response:
-            cookies_backup = dict(self.http.cookies).copy()
+            cookies_backup = Cookies(self.http.cookies)
             ct_headers = {
                 'Accept-Language': f'{self.language},{self.language.split("-")[0]};q=0.9',
                 'Cache-Control': 'no-cache',
                 'Referer': f'https://{DOMAIN}',
                 'User-Agent': self._user_agent
             }
-            await self.client_transaction.init(self.http, ct_headers)
-            self.http.cookies = cookies_backup
+            try:
+                await self.client_transaction.init(self.http, ct_headers)
+            finally:
+                self.http.cookies = cookies_backup
 
         tid = self.client_transaction.generate_transaction_id(method=method, path=urlparse(url).path)
         headers['X-Client-Transaction-Id'] = tid

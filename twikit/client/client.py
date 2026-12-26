@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 
 import filetype
 import pyotp
-from httpx import AsyncClient, AsyncHTTPTransport, Response
+from httpx import AsyncClient, AsyncHTTPTransport, Cookies, Response
 from httpx._utils import URLPattern
 
 from .._captcha import Capsolver
@@ -56,10 +56,18 @@ from ..utils import (
     find_entry_by_type,
     httpx_transport_to_url
 )
-from ..x_client_transaction.utils import handle_x_migration
 from ..x_client_transaction import ClientTransaction
 from .gql import GQLClient
 from .v11 import V11Client
+
+
+def _check_graphql(data: Any, response: Response) -> None:
+    """An HTTP success can still carry a GraphQL error or missing data."""
+    if not isinstance(data, dict) or data.get('errors'):
+        raise TwitterException('GraphQL request failed', headers=response.headers)
+    payload = data.get('data')
+    if not isinstance(payload, dict) or not any(value is not None for value in payload.values()):
+        raise TwitterException('GraphQL returned no data', headers=response.headers)
 
 
 class Client:
@@ -106,7 +114,6 @@ class Client:
 
         self.http = AsyncClient(proxy=proxy, **kwargs)
         self.language = language
-        self.proxy = proxy
         self.captcha_solver = captcha_solver
         if captcha_solver is not None:
             captcha_solver.client = self
@@ -132,15 +139,17 @@ class Client:
         headers = kwargs.pop('headers', {})
 
         if not self.client_transaction.home_page_response:
-            cookies_backup = self.get_cookies().copy()
+            cookies_backup = Cookies(self.http.cookies)
             ct_headers = {
                 'Accept-Language': f'{self.language},{self.language.split("-")[0]};q=0.9',
                 'Cache-Control': 'no-cache',
                 'Referer': f'https://{DOMAIN}',
                 'User-Agent': self._user_agent
             }
-            await self.client_transaction.init(self.http, ct_headers)
-            self.set_cookies(cookies_backup, clear_cookies=True)
+            try:
+                await self.client_transaction.init(self.http, ct_headers)
+            finally:
+                self.http.cookies = cookies_backup
 
         tid = self.client_transaction.generate_transaction_id(method=method, path=urlparse(url).path)
         headers['X-Client-Transaction-Id'] = tid
@@ -154,9 +163,13 @@ class Client:
         except json.decoder.JSONDecodeError:
             response_data = response.text
 
-        if isinstance(response_data, dict) and 'errors' in response_data:
-            error_code = response_data['errors'][0]['code']
-            error_message = response_data['errors'][0].get('message')
+        if response.status_code == 429 and raise_exception:
+            raise TooManyRequests('Rate limited by X', headers=response.headers)
+
+        errors = response_data.get('errors') if isinstance(response_data, dict) else None
+        if isinstance(errors, list) and errors and isinstance(errors[0], dict):
+            error_code = errors[0].get('code')
+            error_message = errors[0].get('message')
             if error_code in (37, 64):
                 # Account suspended
                 raise AccountSuspended(error_message)
@@ -193,16 +206,11 @@ class Client:
             elif status_code == 408:
                 raise RequestTimeout(message, headers=response.headers)
             elif status_code == 429:
-                if await self._get_user_state() == 'suspended':
-                    raise AccountSuspended(message, headers=response.headers)
                 raise TooManyRequests(message, headers=response.headers)
             elif 500 <= status_code < 600:
                 raise ServerError(message, headers=response.headers)
             else:
                 raise TwitterException(message, headers=response.headers)
-
-        if status_code == 200:
-            return response_data, response
 
         return response_data, response
 
@@ -319,8 +327,8 @@ class Client:
             If the specified file exists, cookies will be loaded from it, potentially bypassing the login process.
             After a successful login, cookies will be saved to this file for future use.
         enable_ui_metrics : :class:`bool`, default=True
-            If set to True, obfuscated ui_metrics function will be executed using js2py,
-            and the result will be sent to the API. Enabling this may reduce the risk of account suspension.
+            Run the UI metrics function with QuickJS on Python 3.14+ or
+            Js2Py on earlier versions and send its result to the API.
 
         Examples
         --------
@@ -1574,10 +1582,15 @@ class Client:
         """
         response, _ = await self.gql.tweet_detail(tweet_id, cursor)
 
-        if 'errors' in response:
-            raise TweetNotAvailable(response['errors'][0]['message'])
+        if not isinstance(response, dict):
+            raise TweetNotAvailable(f'Invalid detail response for tweet {tweet_id}')
+        if response.get('errors'):
+            raise TweetNotAvailable(response['errors'][0].get('message', 'Tweet unavailable'))
 
-        entries = find_dict(response, 'entries', find_one=True)[0]
+        timelines = find_dict(response, 'entries', find_one=True)
+        if not timelines:
+            raise TweetNotAvailable(f'No timeline for tweet {tweet_id}')
+        entries = timelines[0]
         reply_to = []
         replies_list = []
         related_tweets = []
@@ -1629,6 +1642,9 @@ class Client:
                     display_type = find_dict(entry, 'tweetDisplayType', True)
                     if display_type and display_type[0] == 'SelfThread':
                         tweet.thread = [tweet_object, *replies]
+
+        if tweet is None or tweet.id != tweet_id:
+            raise TweetNotAvailable(f'Tweet {tweet_id} missing from detail response')
 
         if entries[-1]['entryId'].startswith('cursor'):
             # if has more replies
@@ -1908,7 +1924,9 @@ class Client:
             'Media': self.gql.user_media,
             'Likes': self.gql.user_likes,
         }[tweet_type]
-        response, _ = await f(user_id, count, cursor)
+        response, http_response = await f(user_id, count, cursor)
+        if tweet_type == 'Likes':
+            _check_graphql(response, http_response)
 
         instructions_ = find_dict(response, 'instructions', True)
         if not instructions_:
@@ -1916,6 +1934,8 @@ class Client:
         instructions = instructions_[0]
 
         items = instructions[-1]['entries']
+        if not items:
+            return Result([])
         next_cursor = items[-1]['content']['value']
         previous_cursor = items[-2]['content']['value']
 
@@ -2127,7 +2147,8 @@ class Client:
         --------
         .favorite_tweet
         """
-        _, response = await self.gql.unfavorite_tweet(tweet_id)
+        data, response = await self.gql.unfavorite_tweet(tweet_id)
+        _check_graphql(data, response)
         return response
 
     async def retweet(self, tweet_id: str) -> Response:
@@ -2234,7 +2255,8 @@ class Client:
         --------
         .bookmark_tweet
         """
-        _, response = await self.gql.delete_bookmark(tweet_id)
+        data, response = await self.gql.delete_bookmark(tweet_id)
+        _check_graphql(data, response)
         return response
 
     async def get_bookmarks(
@@ -2273,12 +2295,13 @@ class Client:
         <Tweet id="...">
         """
         if folder_id is None:
-            response, _ = await self.gql.bookmarks(count, cursor)
+            response, http_response = await self.gql.bookmarks(count, cursor)
         else:
-            response, _ = await self.gql.bookmark_folder_timeline(count, cursor, folder_id)
+            response, http_response = await self.gql.bookmark_folder_timeline(count, cursor, folder_id)
+        _check_graphql(response, http_response)
 
         items_ = find_dict(response, 'entries', find_one=True)
-        if not items_:
+        if not items_ or not items_[0]:
             return Result([])
         items = items_[0]
         next_cursor = items[-1]['content']['value']
@@ -4318,7 +4341,3 @@ class Client:
         session.topics -= unsubscribe
 
         return _payload_from_data(response)
-
-    async def _get_user_state(self) -> Literal['normal', 'bounced', 'suspended']:
-        response, _ = await self.v11.user_state()
-        return response['userState']

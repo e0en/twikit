@@ -10,7 +10,8 @@ from functools import reduce
 from .cubic_curve import Cubic
 from .interpolate import interpolate
 from .rotation import convert_rotation_to_matrix
-from .utils import float_to_hex, is_odd, base64_encode, handle_x_migration
+from ..errors import TwitterException, Unauthorized
+from .utils import check_response, float_to_hex, is_odd, base64_encode, handle_x_migration
 
 ON_DEMAND_FILE_REGEX = re.compile(
     r"""['|\"]{1}ondemand\.s['|\"]{1}:\s*['|\"]{1}([\w]*)['|\"]{1}""", flags=(re.VERBOSE | re.MULTILINE))
@@ -30,13 +31,15 @@ class ClientTransaction:
     async def init(self, session, headers):
         home_page_response = await handle_x_migration(session, headers)
 
-        self.home_page_response = self.validate_response(home_page_response)
+        page = self.validate_response(home_page_response)
         self.DEFAULT_ROW_INDEX, self.DEFAULT_KEY_BYTES_INDICES = await self.get_indices(
-            self.home_page_response, session, headers)
-        self.key = self.get_key(response=self.home_page_response)
+            page, session, headers)
+        self.key = self.get_key(response=page)
         self.key_bytes = self.get_key_bytes(key=self.key)
         self.animation_key = self.get_animation_key(
-            key_bytes=self.key_bytes, response=self.home_page_response)
+            key_bytes=self.key_bytes, response=page)
+        # The clients use this as the readiness flag. Publish it only on success.
+        self.home_page_response = page
 
     async def get_indices(self, home_page_response, session, headers):
         key_byte_indices = []
@@ -46,12 +49,15 @@ class ClientTransaction:
         if on_demand_file:
             on_demand_file_url = f"https://abs.twimg.com/responsive-web/client-web/ondemand.s.{on_demand_file.group(1)}a.js"
             on_demand_file_response = await session.request(method="GET", url=on_demand_file_url, headers=headers)
+            check_response(on_demand_file_response)
             key_byte_indices_match = INDICES_REGEX.finditer(
                 str(on_demand_file_response.text))
             for item in key_byte_indices_match:
                 key_byte_indices.append(item.group(2))
         if not key_byte_indices:
-            raise Exception("Couldn't get KEY_BYTE indices")
+            if response.select_one('input[autocomplete="username"]'):
+                raise Unauthorized('X returned a sign-in page during initialization')
+            raise TwitterException('X returned unsupported transaction metadata')
         key_byte_indices = list(map(int, key_byte_indices))
         return key_byte_indices[0], key_byte_indices[1:]
 

@@ -48,11 +48,11 @@ class User:
         Indicates if the user is verified.
     possibly_sensitive : :class:`bool`
         Indicates if the user's content may be sensitive.
-    can_dm : :class:`bool`
+    can_dm : :class:`bool` | None
         Indicates whether the user can receive direct messages.
-    can_media_tag : :class:`bool`
+    can_media_tag : :class:`bool` | None
         Indicates whether the user can be tagged in media.
-    want_retweets : :class:`bool`
+    want_retweets : :class:`bool` | None
         Indicates if the user wants retweets.
     default_profile : :class:`bool`
         Indicates if the user has the default profile.
@@ -105,9 +105,9 @@ class User:
         self.is_blue_verified: bool = data['is_blue_verified']
         self.verified: bool = legacy['verified']
         self.possibly_sensitive: bool = legacy['possibly_sensitive']
-        self.can_dm: bool = legacy['can_dm']
-        self.can_media_tag: bool = legacy['can_media_tag']
-        self.want_retweets: bool = legacy['want_retweets']
+        self.can_dm: bool | None = legacy.get('can_dm')
+        self.can_media_tag: bool | None = legacy.get('can_media_tag')
+        self.want_retweets: bool | None = legacy.get('want_retweets')
         self.default_profile: bool = legacy['default_profile']
         self.default_profile_image: bool = legacy['default_profile_image']
         self.has_custom_timelines: bool = legacy['has_custom_timelines']

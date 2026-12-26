@@ -3,26 +3,41 @@ import bs4
 import base64
 from typing import Union
 
+from ..errors import TooManyRequests, Unauthorized
+
+
+def check_response(response):
+    if response.status_code == 429:
+        raise TooManyRequests('Rate limited during initialization', headers=response.headers)
+    if response.status_code in (401, 403):
+        raise Unauthorized('X denied access during initialization', headers=response.headers)
+    response.raise_for_status()
+
+
+def _parse_page(response):
+    check_response(response)
+    return bs4.BeautifulSoup(response.content, 'lxml')
+
 
 async def handle_x_migration(session, headers):
     home_page = None
     migration_redirection_regex = re.compile(
         r"""(http(?:s)?://(?:www\.)?(twitter|x){1}\.com(/x)?/migrate([/?])?tok=[a-zA-Z0-9%\-_]+)+""", re.VERBOSE)
     response = await session.request(method="GET", url="https://x.com", headers=headers)
-    home_page = bs4.BeautifulSoup(response.content, 'lxml')
+    home_page = _parse_page(response)
     migration_url = home_page.select_one("meta[http-equiv='refresh']")
     migration_redirection_url = re.search(migration_redirection_regex, str(
         migration_url)) or re.search(migration_redirection_regex, str(response.content))
     if migration_redirection_url:
         response = await session.request(method="GET", url=migration_redirection_url.group(0), headers=headers)
-        home_page = bs4.BeautifulSoup(response.content, 'lxml')
+        home_page = _parse_page(response)
     migration_form = home_page.select_one("form[name='f']") or home_page.select_one(f"form[action='https://x.com/x/migrate']")
     if migration_form:
         url = migration_form.attrs.get("action", "https://x.com/x/migrate") + "/?mx=2"
         method = migration_form.attrs.get("method", "POST")
         request_payload = {input_field.get("name"): input_field.get("value") for input_field in migration_form.select("input")}
         response = await session.request(method=method, url=url, data=request_payload, headers=headers)
-        home_page = bs4.BeautifulSoup(response.content, 'lxml')
+        home_page = _parse_page(response)
     return home_page
 
 

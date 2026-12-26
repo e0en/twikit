@@ -7,12 +7,12 @@ https://github.com/d60/twikit
 A Python library for interacting with the Twitter API.
 """
 
-__version__ = '2.3.3'
+__version__ = '2.3.3+python315.1'
 
 import asyncio
 import os
 
-if os.name == 'nt':
+if os.name == 'nt' and hasattr(asyncio, 'set_event_loop_policy'):
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
 from ._captcha import Capsolver
